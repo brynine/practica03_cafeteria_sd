@@ -57,7 +57,7 @@ def iniciar_servidor():
         FacturacionService(), servidor
     )
 
-    servidor.add_insecure_port("127.0.0.1:50052")
+    servidor.add_insecure_port("0.0.0.0:50052")
 
     servidor.start()
 

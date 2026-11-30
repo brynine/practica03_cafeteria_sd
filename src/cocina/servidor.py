@@ -86,7 +86,7 @@ def iniciar_servidor():
 
     cocina_pb2_grpc.add_CocinaServiceServicer_to_server(CocinaService(), servidor)
 
-    servidor.add_insecure_port("127.0.0.1:50053")
+    servidor.add_insecure_port("0.0.0.0:50053")
 
     servidor.start()
 

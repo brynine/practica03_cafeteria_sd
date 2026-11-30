@@ -42,7 +42,7 @@ def iniciar_servidor():
 
     caja_pb2_grpc.add_CajaServiceServicer_to_server(CajaService(), servidor)
 
-    servidor.add_insecure_port("127.0.0.1:50051")
+    servidor.add_insecure_port("0.0.0.0:50051")
 
     servidor.start()
 

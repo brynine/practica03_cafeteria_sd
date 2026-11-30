@@ -1,5 +1,5 @@
-from threading import Lock
 from uuid import uuid4
+from pathlib import Path
 
 import grpc
 from fastapi import (
@@ -11,16 +11,22 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+from src.pedidos import database
 from src.caja import caja_pb2, caja_pb2_grpc
 from src.facturacion import facturacion_pb2, facturacion_pb2_grpc
 from src.cocina import cocina_pb2, cocina_pb2_grpc
 
-from pathlib import Path
-from fastapi.responses import FileResponse
+import os
 
 app = FastAPI(title="Cafetería Universitaria - Pedidos")
+
+# Direcciones de los microservicios gRPC
+CAJA_GRPC_HOST = os.getenv("CAJA_GRPC_HOST", "127.0.0.1")
+FACTURACION_GRPC_HOST = os.getenv("FACTURACION_GRPC_HOST", "127.0.0.1")
+COCINA_GRPC_HOST = os.getenv("COCINA_GRPC_HOST", "127.0.0.1")
 
 
 @app.get("/app", include_in_schema=False)
@@ -37,10 +43,7 @@ def mostrar_administracion():
     return FileResponse(ruta_html)
 
 
-# Almacenamiento temporal en memoria
-pedidos = {}
-claves_idempotencia = {}
-candado = Lock()
+# Conexiones WebSocket locales a esta instancia de la API
 conexiones_ws = {}
 
 
@@ -54,75 +57,89 @@ def verificar_salud():
     return {"estado": "activo"}
 
 
-# fragmento dado por la ia para controlar reintentos con Idempotency-Key.
 @app.post("/pedidos", status_code=201)
 def crear_pedido(
     datos: PedidoCrear,
     response: Response,
     idempotency_key: str = Header(..., alias="Idempotency-Key", min_length=1),
 ):
-    with candado:
-        pedido_id_existente = claves_idempotencia.get(idempotency_key)
+    pedido_id = str(uuid4())
 
-        if pedido_id_existente is not None:
-            pedido_existente = pedidos[pedido_id_existente]
+    try:
+        pedido, creado = database.crear_pedido(
+            pedido_id=pedido_id,
+            producto=datos.producto,
+            cantidad=datos.cantidad,
+            idempotency_key=idempotency_key,
+        )
 
-            if (
-                pedido_existente["producto"] != datos.producto
-                or pedido_existente["cantidad"] != datos.cantidad
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="Clave de idempotencia utilizada con otros datos",
-                )
+    except Exception as error:
+        print(f"Error al registrar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo registrar el pedido",
+        ) from error
 
-            response.status_code = 200
-            return pedido_existente
+    # Si la clave ya existía, comprobar que los datos sean iguales.
+    if not creado:
+        if pedido["producto"] != datos.producto or pedido["cantidad"] != datos.cantidad:
+            raise HTTPException(
+                status_code=409,
+                detail="Clave de idempotencia utilizada con otros datos",
+            )
 
-        pedido_id = str(uuid4())
+        response.status_code = 200
 
-        pedido = {
-            "pedido_id": pedido_id,
-            "producto": datos.producto,
-            "cantidad": datos.cantidad,
-            "estado": "PENDIENTE_PAGO",
-        }
-
-        pedidos[pedido_id] = pedido
-        claves_idempotencia[idempotency_key] = pedido_id
-
-        return pedido
+    return pedido
 
 
 @app.get("/pedidos/{pedido_id}")
 def consultar_pedido(pedido_id: str):
-    with candado:
-        pedido = pedidos.get(pedido_id)
+    try:
+        pedido = database.obtener_pedido(pedido_id)
 
-        if pedido is None:
-            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    except Exception as error:
+        print(f"Error al consultar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pedido",
+        ) from error
 
-        return pedido.copy()
+    if pedido is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Pedido no encontrado",
+        )
+
+    return pedido
 
 
 # fragmento dado por la ia para integración con Caja mediante gRPC y manejo de timeouts.
 # Nuevo endpoint: solicitar el pago mediante gRPC
+
+
 @app.post("/pedidos/{pedido_id}/pagar")
 def pagar_pedido(pedido_id: str):
 
-    with candado:
-        pedido = pedidos.get(pedido_id)
+    try:
+        pedido = database.obtener_pedido(pedido_id)
+    except Exception as error:
+        print(f"Error al consultar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pedido en la base de datos",
+        ) from error
 
-        if pedido is None:
-            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    if pedido is None:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado")
 
-        # Si ya fue pagado, no necesitamos repetir la operación
-        if pedido.get("pago_id"):
-            return pedido.copy()
+    # Si ya fue pagado, no necesitamos repetir la operación
+    if pedido.get("pago_id"):
+        return pedido
 
     try:
         # Abrir conexión con el microservicio de Caja
-        with grpc.insecure_channel("127.0.0.1:50051") as canal:
+        with grpc.insecure_channel(f"{CAJA_GRPC_HOST}:50051") as canal:
             cliente = caja_pb2_grpc.CajaServiceStub(canal)
 
             solicitud = caja_pb2.PagoSolicitud(pedido_id=pedido_id)
@@ -131,12 +148,16 @@ def pagar_pedido(pedido_id: str):
             respuesta = cliente.RegistrarPago(solicitud, timeout=3)
 
     except grpc.RpcError as error:
-        # No sabemos si Caja alcanzó a registrar el pago
-        with candado:
-            pedido = pedidos[pedido_id]
+        try:
+            pedido = database.obtener_pedido(pedido_id)
 
-            if not pedido.get("pago_id"):
-                pedido["estado"] = "PAGO_PENDIENTE_VERIFICACION"
+            if pedido and not pedido.get("pago_id"):
+                database.actualizar_pedido(
+                    pedido_id,
+                    estado="PAGO_PENDIENTE_VERIFICACION",
+                )
+        except Exception as db_error:
+            print(f"Error al actualizar el pedido: {db_error}")
 
         raise HTTPException(
             status_code=503,
@@ -148,74 +169,111 @@ def pagar_pedido(pedido_id: str):
         ) from error
 
     if respuesta.estado != "APROBADO":
-        with candado:
-            pedido = pedidos[pedido_id]
-
-            if not pedido.get("pago_id"):
-                pedido["estado"] = "PAGO_PENDIENTE_VERIFICACION"
+        try:
+            database.actualizar_pedido(
+                pedido_id,
+                estado="PAGO_PENDIENTE_VERIFICACION",
+            )
+        except Exception as error:
+            print(f"Error al actualizar el pedido: {error}")
 
         raise HTTPException(
-            status_code=502, detail="Caja no confirmó la aprobación del pago"
+            status_code=502,
+            detail="Caja no confirmó la aprobación del pago",
         )
 
-    # Actualizar el pedido después de recibir la aprobación
-    with candado:
-        pedido = pedidos[pedido_id]
-        pedido["estado"] = "PAGADO"
-        pedido["pago_id"] = respuesta.pago_id
+    # Guardar el pago confirmado en PostgreSQL
+    try:
+        pedido = database.actualizar_pedido(
+            pedido_id,
+            estado="PAGADO",
+            pago_id=respuesta.pago_id,
+        )
+    except Exception as error:
+        print(f"Error al guardar el pago: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="El pago fue confirmado, pero no se pudo actualizar el pedido",
+        ) from error
 
-        return pedido.copy()
+    return pedido
 
 
 @app.post("/pedidos/{pedido_id}/facturar")
 def facturar_pedido(pedido_id: str):
 
-    with candado:
-        pedido = pedidos.get(pedido_id)
+    try:
+        pedido = database.obtener_pedido(pedido_id)
+    except Exception as error:
+        print(f"Error al consultar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pedido en la base de datos",
+        ) from error
 
-        if pedido is None:
-            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    if pedido is None:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado")
 
-        # No emitir nuevamente un comprobante existente
-        if pedido.get("comprobante_id"):
-            return pedido.copy()
+    # No emitir nuevamente un comprobante existente
+    if pedido.get("comprobante_id"):
+        return pedido
 
-        if pedido["estado"] == "FACTURACION_EN_PROCESO":
-            raise HTTPException(
-                status_code=409, detail="La facturación ya está en proceso"
-            )
+    if pedido["estado"] == "FACTURACION_EN_PROCESO":
+        raise HTTPException(
+            status_code=409,
+            detail="La facturación ya está en proceso",
+        )
 
-        # Solo se pueden facturar pedidos pagados
-        if pedido["estado"] not in ("PAGADO", "FACTURACION_PENDIENTE_VERIFICACION"):
-            raise HTTPException(
-                status_code=409, detail="El pedido todavía no tiene un pago confirmado"
-            )
+    # Solo se pueden facturar pedidos pagados
+    if pedido["estado"] not in (
+        "PAGADO",
+        "FACTURACION_PENDIENTE_VERIFICACION",
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido todavía no tiene un pago confirmado",
+        )
 
-        pago_id = pedido.get("pago_id")
+    pago_id = pedido.get("pago_id")
 
-        if not pago_id:
-            raise HTTPException(
-                status_code=409, detail="El pedido no tiene un identificador de pago"
-            )
-
-        pedido["estado"] = "FACTURACION_EN_PROCESO"
+    if not pago_id:
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido no tiene un identificador de pago",
+        )
 
     try:
-        with grpc.insecure_channel("127.0.0.1:50052") as canal:
+        database.actualizar_pedido(
+            pedido_id,
+            estado="FACTURACION_EN_PROCESO",
+        )
+    except Exception as error:
+        print(f"Error al actualizar el pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo actualizar el estado del pedido",
+        ) from error
 
+    try:
+        with grpc.insecure_channel(f"{FACTURACION_GRPC_HOST}:50052") as canal:
             cliente = facturacion_pb2_grpc.FacturacionServiceStub(canal)
 
             solicitud = facturacion_pb2.ComprobanteSolicitud(
-                pedido_id=pedido_id, pago_id=pago_id
+                pedido_id=pedido_id,
+                pago_id=pago_id,
             )
 
             respuesta = cliente.EmitirComprobante(solicitud, timeout=3)
 
     except grpc.RpcError as error:
 
-        with candado:
-            pedido = pedidos[pedido_id]
-            pedido["estado"] = "FACTURACION_PENDIENTE_VERIFICACION"
+        try:
+            database.actualizar_pedido(
+                pedido_id,
+                estado="FACTURACION_PENDIENTE_VERIFICACION",
+            )
+        except Exception as db_error:
+            print(f"Error al actualizar el pedido: {db_error}")
 
         raise HTTPException(
             status_code=503,
@@ -233,68 +291,106 @@ def facturar_pedido(pedido_id: str):
         or respuesta.pago_id != pago_id
         or not respuesta.comprobante_id
     ):
-        with candado:
-            pedido = pedidos[pedido_id]
-            pedido["estado"] = "FACTURACION_PENDIENTE_VERIFICACION"
+        try:
+            database.actualizar_pedido(
+                pedido_id,
+                estado="FACTURACION_PENDIENTE_VERIFICACION",
+            )
+        except Exception as error:
+            print(f"Error al actualizar el pedido: {error}")
 
         raise HTTPException(
-            status_code=502, detail="Facturación devolvió una respuesta no válida"
+            status_code=502,
+            detail="Facturación devolvió una respuesta no válida",
         )
 
-    # Registrar el comprobante confirmado
-    with candado:
-        pedido = pedidos[pedido_id]
+    # Registrar el comprobante confirmado en PostgreSQL
+    try:
+        pedido = database.actualizar_pedido(
+            pedido_id,
+            estado="FACTURADO",
+            comprobante_id=respuesta.comprobante_id,
+        )
+    except Exception as error:
+        print(f"Error al guardar el comprobante: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="El comprobante fue emitido, pero no se pudo actualizar el pedido",
+        ) from error
 
-        pedido["estado"] = "FACTURADO"
-        pedido["comprobante_id"] = respuesta.comprobante_id
-
-        return pedido.copy()
+    return pedido
 
 
 @app.post("/pedidos/{pedido_id}/enviar-cocina")
 def enviar_cocina(pedido_id: str):
 
-    with candado:
-        pedido = pedidos.get(pedido_id)
+    try:
+        pedido = database.obtener_pedido(pedido_id)
+    except Exception as error:
+        print(f"Error al consultar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pedido en la base de datos",
+        ) from error
 
-        if pedido is None:
-            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+    if pedido is None:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado")
 
-        # Evitar enviar nuevamente pedidos ya procesados
-        if pedido["estado"] in ("EN_PREPARACION", "LISTO"):
-            return pedido.copy()
+    # Evitar enviar nuevamente pedidos ya procesados
+    if pedido["estado"] in ("EN_PREPARACION", "LISTO"):
+        return pedido
 
-        if pedido["estado"] == "ENVIO_COCINA_EN_PROCESO":
-            raise HTTPException(
-                status_code=409, detail="El envío a Cocina ya está en proceso"
-            )
+    if pedido["estado"] == "ENVIO_COCINA_EN_PROCESO":
+        raise HTTPException(
+            status_code=409,
+            detail="El envío a Cocina ya está en proceso",
+        )
 
-        # Cocina solamente recibe pedidos facturados
-        if pedido["estado"] not in ("FACTURADO", "COCINA_PENDIENTE_VERIFICACION"):
-            raise HTTPException(
-                status_code=409,
-                detail="El pedido debe estar facturado antes de enviarse a Cocina",
-            )
+    # Cocina solamente recibe pedidos facturados
+    if pedido["estado"] not in (
+        "FACTURADO",
+        "COCINA_PENDIENTE_VERIFICACION",
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido debe estar facturado antes de enviarse a Cocina",
+        )
 
-        producto = pedido["producto"]
-        cantidad = pedido["cantidad"]
-        pedido["estado"] = "ENVIO_COCINA_EN_PROCESO"
+    producto = pedido["producto"]
+    cantidad = pedido["cantidad"]
 
     try:
-        with grpc.insecure_channel("127.0.0.1:50053") as canal:
+        database.actualizar_pedido(
+            pedido_id,
+            estado="ENVIO_COCINA_EN_PROCESO",
+        )
+    except Exception as error:
+        print(f"Error al actualizar el pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo actualizar el estado del pedido",
+        ) from error
 
+    try:
+        with grpc.insecure_channel(f"{COCINA_GRPC_HOST}:50053") as canal:
             cliente = cocina_pb2_grpc.CocinaServiceStub(canal)
 
             solicitud = cocina_pb2.PedidoCocinaSolicitud(
-                pedido_id=pedido_id, producto=producto, cantidad=cantidad
+                pedido_id=pedido_id,
+                producto=producto,
+                cantidad=cantidad,
             )
 
             respuesta = cliente.RecibirPedido(solicitud, timeout=3)
 
     except grpc.RpcError as error:
-        with candado:
-            pedido = pedidos[pedido_id]
-            pedido["estado"] = "COCINA_PENDIENTE_VERIFICACION"
+        try:
+            database.actualizar_pedido(
+                pedido_id,
+                estado="COCINA_PENDIENTE_VERIFICACION",
+            )
+        except Exception as db_error:
+            print(f"Error al actualizar el pedido: {db_error}")
 
         raise HTTPException(
             status_code=503,
@@ -309,42 +405,63 @@ def enviar_cocina(pedido_id: str):
         "EN_PREPARACION",
         "LISTO",
     ):
-        with candado:
-            pedido = pedidos[pedido_id]
-            pedido["estado"] = "COCINA_PENDIENTE_VERIFICACION"
+        try:
+            database.actualizar_pedido(
+                pedido_id,
+                estado="COCINA_PENDIENTE_VERIFICACION",
+            )
+        except Exception as error:
+            print(f"Error al actualizar el pedido: {error}")
 
         raise HTTPException(
-            status_code=502, detail="Cocina devolvió una respuesta no válida"
+            status_code=502,
+            detail="Cocina devolvió una respuesta no válida",
         )
 
-    with candado:
-        pedido = pedidos[pedido_id]
-        pedido["estado"] = respuesta.estado
+    try:
+        pedido = database.actualizar_pedido(
+            pedido_id,
+            estado=respuesta.estado,
+        )
+    except Exception as error:
+        print(f"Error al guardar el estado de Cocina: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Cocina recibió el pedido, pero no se pudo actualizar su estado",
+        ) from error
 
-        return pedido.copy()
+    return pedido
 
 
 @app.post("/pedidos/{pedido_id}/marcar-listo")
 def marcar_pedido_listo(pedido_id: str, background_tasks: BackgroundTasks):
 
-    with candado:
-        pedido = pedidos.get(pedido_id)
-
-        if pedido is None:
-            raise HTTPException(status_code=404, detail="Pedido no encontrado")
-
-        # Si ya está listo, devolver el estado actual
-        if pedido["estado"] == "LISTO":
-            return pedido.copy()
-
-        if pedido["estado"] != "EN_PREPARACION":
-            raise HTTPException(
-                status_code=409, detail="El pedido no está en preparación"
-            )
-
+    # Consultar el pedido en PostgreSQL
     try:
-        with grpc.insecure_channel("127.0.0.1:50053") as canal:
+        pedido = database.obtener_pedido(pedido_id)
+    except Exception as error:
+        print(f"Error al consultar pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el pedido en la base de datos",
+        ) from error
 
+    if pedido is None:
+        raise HTTPException(status_code=404, detail="Pedido no encontrado")
+
+    # Si ya está listo, devolver el estado actual
+    if pedido["estado"] == "LISTO":
+        return pedido
+
+    if pedido["estado"] != "EN_PREPARACION":
+        raise HTTPException(
+            status_code=409,
+            detail="El pedido no está en preparación",
+        )
+
+    # Solicitar a Cocina que marque el pedido como listo
+    try:
+        with grpc.insecure_channel(f"{COCINA_GRPC_HOST}:50053") as canal:
             cliente = cocina_pb2_grpc.CocinaServiceStub(canal)
 
             solicitud = cocina_pb2.PedidoIdSolicitud(pedido_id=pedido_id)
@@ -360,62 +477,30 @@ def marcar_pedido_listo(pedido_id: str, background_tasks: BackgroundTasks):
             },
         ) from error
 
+    # Validar la respuesta de Cocina
     if respuesta.pedido_id != pedido_id or respuesta.estado != "LISTO":
         raise HTTPException(
-            status_code=502, detail="Cocina devolvió una respuesta no válida"
+            status_code=502,
+            detail="Cocina devolvió una respuesta no válida",
         )
 
-    with candado:
-        pedido = pedidos[pedido_id]
-
-        # Comprobar si es la primera confirmación
-        primera_confirmacion = pedido["estado"] != "LISTO"
-
-        pedido["estado"] = "LISTO"
-        resultado = pedido.copy()
+    # Guardar el nuevo estado en PostgreSQL
+    try:
+        pedido = database.actualizar_pedido(
+            pedido_id,
+            estado="LISTO",
+        )
+    except Exception as error:
+        print(f"Error al actualizar el pedido: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="Cocina confirmó el pedido, pero no se pudo actualizar la base de datos",
+        ) from error
 
     # Notificar al estudiante después de actualizar el estado
-    if primera_confirmacion:
-        background_tasks.add_task(notificar_pedido_listo, pedido_id)
+    background_tasks.add_task(notificar_pedido_listo, pedido_id)
 
-    return resultado
-
-
-# fragmento dado por la ia para la gestión de conexiones y desconexiones WebSocket.
-@app.websocket("/ws/pedidos/{pedido_id}")
-async def recibir_notificaciones(websocket: WebSocket, pedido_id: str):
-    with candado:
-        pedido = pedidos.get(pedido_id)
-        estado_actual = pedido["estado"] if pedido else None
-
-    if estado_actual is None:
-        await websocket.close(code=1008)
-        return
-
-    await websocket.accept()
-
-    # Registrar la conexión asociada al pedido
-    conexiones_ws.setdefault(pedido_id, set()).add(websocket)
-
-    try:
-        # Informar el estado actual al conectarse
-        await websocket.send_json(
-            {"tipo": "ESTADO_ACTUAL", "pedido_id": pedido_id, "estado": estado_actual}
-        )
-
-        # Mantener abierta la conexión
-        while True:
-            await websocket.receive_text()
-
-    except WebSocketDisconnect:
-        print(f"Cliente desconectado del pedido: {pedido_id}")
-
-    finally:
-        # Liberar la conexión al desconectarse
-        conexiones_ws[pedido_id].discard(websocket)
-
-        if not conexiones_ws[pedido_id]:
-            del conexiones_ws[pedido_id]
+    return pedido
 
 
 # Enviar notificaciones cuando un pedido esté listo
@@ -428,7 +513,6 @@ async def notificar_pedido_listo(pedido_id: str):
         "mensaje": "Tu pedido está listo para retirar",
     }
 
-    # Copiar la colección para recorrerla con seguridad
     clientes = list(conexiones_ws.get(pedido_id, set()))
 
     for cliente in clientes:
@@ -439,12 +523,68 @@ async def notificar_pedido_listo(pedido_id: str):
             conexiones_ws.get(pedido_id, set()).discard(cliente)
 
 
+# fragmento dado por la ia para la gestión de conexiones y desconexiones WebSocket.
+@app.websocket("/ws/pedidos/{pedido_id}")
+async def recibir_notificaciones(websocket: WebSocket, pedido_id: str):
+
+    # Consultar el pedido en PostgreSQL
+    try:
+        pedido = database.obtener_pedido(pedido_id)
+    except Exception as error:
+        print(f"Error al consultar pedido para WebSocket: {error}")
+        await websocket.accept()
+        await websocket.close(code=1011)
+        return
+
+    if pedido is None:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+
+    # Registrar la conexión asociada al pedido
+    conexiones_ws.setdefault(pedido_id, set()).add(websocket)
+
+    try:
+        # Informar el estado actual al conectarse
+        await websocket.send_json(
+            {
+                "tipo": "ESTADO_ACTUAL",
+                "pedido_id": pedido_id,
+                "estado": pedido["estado"],
+            }
+        )
+
+        # Mantener abierta la conexión
+        while True:
+            await websocket.receive_text()
+
+    except WebSocketDisconnect:
+        print(f"Cliente desconectado del pedido: {pedido_id}")
+
+    finally:
+        # Liberar la conexión al desconectarse
+        clientes = conexiones_ws.get(pedido_id)
+
+        if clientes is not None:
+            clientes.discard(websocket)
+
+            if not clientes:
+                conexiones_ws.pop(pedido_id, None)
+
+
 @app.get("/admin/estadisticas")
 def obtener_estadisticas():
 
-    # Obtener una copia de los pedidos registrados
-    with candado:
-        lista_pedidos = [pedido.copy() for pedido in pedidos.values()]
+    # Obtener los pedidos registrados en PostgreSQL
+    try:
+        lista_pedidos = database.listar_pedidos()
+    except Exception as error:
+        print(f"Error al consultar estadísticas: {error}")
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudieron obtener las estadísticas",
+        ) from error
 
     # Solo considerar ventas con pago confirmado
     ventas = [pedido for pedido in lista_pedidos if pedido.get("pago_id")]
@@ -454,7 +594,6 @@ def obtener_estadisticas():
 
     for pedido in lista_pedidos:
         estado = pedido["estado"]
-
         pedidos_por_estado[estado] = pedidos_por_estado.get(estado, 0) + 1
 
     # Calcular unidades vendidas por producto
@@ -472,7 +611,10 @@ def obtener_estadisticas():
     producto_mas_vendido = None
 
     if unidades_por_producto:
-        producto_mas_vendido = max(unidades_por_producto, key=unidades_por_producto.get)
+        producto_mas_vendido = max(
+            unidades_por_producto,
+            key=unidades_por_producto.get,
+        )
 
     return {
         "total_pedidos": len(lista_pedidos),

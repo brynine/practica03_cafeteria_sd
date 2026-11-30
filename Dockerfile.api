@@ -1,0 +1,25 @@
+
+FROM python:3.12-slim
+
+WORKDIR /app
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+
+# Instalar dependencias antes de copiar el código
+COPY requirements.txt .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Crear usuario sin privilegios de root
+RUN useradd --create-home --uid 10001 appuser
+
+# Copiar el código asignando su propiedad al usuario
+COPY --chown=appuser:appuser src ./src
+
+EXPOSE 8000
+
+# Ejecutar la aplicación sin privilegios de root
+USER appuser
+
+CMD ["uvicorn", "src.pedidos.main:app", "--host", "0.0.0.0", "--port", "8000"]

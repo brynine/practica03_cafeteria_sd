@@ -1,5 +1,8 @@
-fastapi
-uvicorn
-grpcio
-grpcio-tools
-websockets
+
+fastapi==0.115.12
+uvicorn==0.34.0
+grpcio==1.85.1
+grpcio-tools==1.85.1
+protobuf==7.35.1
+websockets==15.0.1
+psycopg[binary]==3.3.9
