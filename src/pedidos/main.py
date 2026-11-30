@@ -21,7 +21,86 @@ from src.cocina import cocina_pb2, cocina_pb2_grpc
 
 import os
 
-app = FastAPI(title="Cafetería Universitaria - Pedidos")
+import asyncio
+import json
+
+from contextlib import asynccontextmanager
+from redis import asyncio as redis_async
+from redis.exceptions import RedisError
+
+CANAL_REDIS = "campusbite:pedidos"
+
+
+async def escuchar_notificaciones_redis():
+    while True:
+        pubsub = None
+
+        try:
+            pubsub = app.state.redis.pubsub()
+            await pubsub.subscribe(CANAL_REDIS)
+
+            print("Listener Redis conectado al canal:", CANAL_REDIS)
+
+            async for evento in pubsub.listen():
+
+                if evento["type"] == "message":
+                    mensaje = json.loads(evento["data"])
+
+                    await enviar_notificacion_local(mensaje)
+
+        except asyncio.CancelledError:
+            raise
+
+        except (RedisError, OSError, json.JSONDecodeError) as error:
+            print(f"Error en el listener Redis: {error}")
+
+        finally:
+            if pubsub is not None:
+                try:
+                    await pubsub.aclose()
+                except RedisError:
+                    pass
+
+        await asyncio.sleep(2)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+
+    redis_url = os.getenv(
+        "REDIS_URL",
+        "redis://127.0.0.1:6379/0",
+    )
+
+    app.state.redis = redis_async.from_url(
+        redis_url,
+        decode_responses=True,
+    )
+
+    app.state.redis_listener = asyncio.create_task(escuchar_notificaciones_redis())
+
+    print("CampusBite: conexión Redis inicializada")
+
+    try:
+        yield
+
+    finally:
+        app.state.redis_listener.cancel()
+
+        try:
+            await app.state.redis_listener
+        except asyncio.CancelledError:
+            pass
+
+        await app.state.redis.aclose()
+
+        print("CampusBite: conexión Redis cerrada")
+
+
+app = FastAPI(
+    title="Cafetería Universitaria - Pedidos",
+    lifespan=lifespan,
+)
 
 # Direcciones de los microservicios gRPC
 CAJA_GRPC_HOST = os.getenv("CAJA_GRPC_HOST", "127.0.0.1")
@@ -45,6 +124,22 @@ def mostrar_administracion():
 
 # Conexiones WebSocket locales a esta instancia de la API
 conexiones_ws = {}
+
+
+async def enviar_notificacion_local(mensaje: dict):
+    pedido_id = mensaje["pedido_id"]
+
+    clientes = list(conexiones_ws.get(pedido_id, set()))
+
+    for cliente in clientes:
+        try:
+            await cliente.send_json(mensaje)
+
+        except (WebSocketDisconnect, RuntimeError, OSError):
+            conexiones_ws.get(pedido_id, set()).discard(cliente)
+
+    if not conexiones_ws.get(pedido_id):
+        conexiones_ws.pop(pedido_id, None)
 
 
 class PedidoCrear(BaseModel):
@@ -513,14 +608,16 @@ async def notificar_pedido_listo(pedido_id: str):
         "mensaje": "Tu pedido está listo para retirar",
     }
 
-    clientes = list(conexiones_ws.get(pedido_id, set()))
+    try:
+        await app.state.redis.publish(
+            CANAL_REDIS,
+            json.dumps(mensaje),
+        )
 
-    for cliente in clientes:
-        try:
-            await cliente.send_json(mensaje)
+        print(f"Notificación publicada en Redis para el pedido: {pedido_id}")
 
-        except (WebSocketDisconnect, RuntimeError, OSError):
-            conexiones_ws.get(pedido_id, set()).discard(cliente)
+    except RedisError as error:
+        print(f"Error al publicar notificación en Redis: {error}")
 
 
 # fragmento dado por la ia para la gestión de conexiones y desconexiones WebSocket.
